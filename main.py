@@ -2,15 +2,23 @@
 
 - Loads source text from Azure Blob Storage once at startup
 - Holds the combined text in memory for the container's lifetime
-- Answers GET ?query=... requests via Gemini
-- Returns a fixed fallback when the answer is not in the source text
+- Answers GET ?query=... requests via a PydanticAI agent
+- Provider is selected purely via environment variables (no code change needed):
+
+    Azure AI Foundry:
+        AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
+        AZURE_OPENAI_DEPLOYMENT=gpt-4.1-mini          (default)
+        AZURE_OPENAI_API_KEY=<key>                    (local dev only; omit in prod → managed identity)
+
+    AWS Bedrock (or any other provider):
+        AI_MODEL=bedrock:anthropic.claude-3-5-haiku-20241022-v1:0
+
+    Any direct provider:
+        AI_MODEL=openai:gpt-4o-mini | anthropic:claude-3-5-haiku-latest | groq:llama-3.3-70b-versatile
 
 Usage:
     docker build -t qna-bot .
-    docker run -p 8000:8000 \
-        -e GEMINI_API_KEY=<key> \
-        -e AZURE_STORAGE_CONNECTION_STRING=<conn_str> \
-        qna-bot
+    docker run -p 8000:8000 --env-file .env qna-bot
 
 Query:
     curl --get --data-urlencode "query=When was Dataroots founded?" \
@@ -22,9 +30,9 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
-from google import genai
-from google.genai import types
 from pydantic import BaseModel
+from pydantic_ai import Agent
+from pydantic_ai.settings import ModelSettings
 
 from scraper import fetch_source_text
 
@@ -37,10 +45,10 @@ logging.basicConfig(level=logging.INFO)
 
 FALLBACK = (
     "Life's a wobbly unicycle ride on a banana peel, "
-    "so embrace the chaos and you might just land on something surprisingly awesome. 🍌"
+    "so embrace the chaos and you might just land on something surprisingly awesome."
 )
 
-SYSTEM_INSTRUCTION_TEMPLATE = """You are an expert Q&A assistant. Your job is to answer the user's questions
+SYSTEM_PROMPT_TEMPLATE = """You are an expert Q&A assistant. Your job is to answer the user's questions
 using ONLY the SOURCE TEXT below as your only context.
 
 Rules you MUST follow:
@@ -56,11 +64,11 @@ Rules you MUST follow:
 """
 
 # ---------------------------------------------------------------------------
-# In-memory state (populated once at startup, kept for the container lifetime)
+# In-memory state
 # ---------------------------------------------------------------------------
 
 class AppState:
-    gemini_client: genai.Client
+    agent: Agent
     source_text: str
 
 
@@ -68,20 +76,55 @@ state = AppState()
 
 
 # ---------------------------------------------------------------------------
-# Lifespan — replaces @modal.enter()
+# Model factory — the only place that knows about providers
+# ---------------------------------------------------------------------------
+
+def _build_model():
+    """Return a PydanticAI model from env vars — no provider logic anywhere else.
+
+    Azure AI Foundry : set AZURE_OPENAI_ENDPOINT (+ optional AZURE_OPENAI_API_KEY).
+    Any other provider: set AI_MODEL=openai:... | bedrock:... | anthropic:... | groq:...
+    """
+    if os.environ.get("AZURE_OPENAI_ENDPOINT"):
+        from openai import AsyncAzureOpenAI  # noqa: PLC0415
+        from pydantic_ai.models.openai import OpenAIModel  # noqa: PLC0415
+        from pydantic_ai.providers.openai import OpenAIProvider  # noqa: PLC0415
+
+        client = AsyncAzureOpenAI(
+            azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
+            api_key=os.environ.get("AZURE_OPENAI_API_KEY"),
+            api_version=os.environ.get("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+        )
+        deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1-mini")
+        logger.info("Provider: Azure AI Foundry — deployment: %s", deployment)
+        return OpenAIModel(deployment, provider=OpenAIProvider(openai_client=client))
+
+    model_str = os.environ.get("AI_MODEL", "openai:gpt-4o-mini")
+    logger.info("Provider: %s", model_str)
+    return model_str
+
+
+# ---------------------------------------------------------------------------
+# Lifespan
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load content from Azure Blob Storage and initialise the Gemini client at startup."""
     logger.info("Starting up — loading source text from Azure Blob Storage…")
     state.source_text = fetch_source_text()
     logger.info("Loaded %d chars from Azure Blob Storage.", len(state.source_text))
 
-    state.gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    logger.info("Gemini client initialised.")
+    state.agent = Agent(
+        model=_build_model(),
+        system_prompt=SYSTEM_PROMPT_TEMPLATE.format(
+            fallback=FALLBACK,
+            source_text=state.source_text,
+        ),
+        model_settings=ModelSettings(temperature=0.0),
+    )
+    logger.info("Agent initialised.")
 
-    yield  # container is now ready to serve requests
+    yield
 
     logger.info("Shutting down.")
 
@@ -93,16 +136,16 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Dataroots QnA Bot",
     description=(
-        "Answers questions over the Dataroots knowledge base using Gemini. "
-        "The KB is loaded from Azure Blob Storage once at container startup and held in memory."
+        "Answers questions over the Dataroots knowledge base using a PydanticAI agent. "
+        "The KB is loaded from Azure Blob Storage once at container startup and held in memory. "
+        "The underlying LLM provider is controlled entirely by environment variables."
     ),
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
 
 class Answer(BaseModel):
-    """The bot's reply — identical shape to the original Modal dataclass."""
     answer: str
 
 
@@ -116,25 +159,12 @@ class Answer(BaseModel):
         "not found in the knowledge base."
     ),
 )
-def ask(
+async def ask(
     query: str = Query(..., description="The question to answer."),
 ) -> Answer:
     if not query.strip():
         raise HTTPException(status_code=400, detail="query must not be empty.")
 
     logger.info("Query: %s", query)
-
-    response = state.gemini_client.models.generate_content(
-        model="gemini-2.5-flash-lite",
-        contents=query,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION_TEMPLATE.format(
-                fallback=FALLBACK,
-                source_text=state.source_text,
-            ),
-            temperature=0.0,
-            top_k=1,
-            top_p=1.0,
-        ),
-    )
-    return Answer(answer=(response.text or "").strip())
+    result = await state.agent.run(query)
+    return Answer(answer=result.output.strip())
